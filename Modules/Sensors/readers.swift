@@ -10,6 +10,7 @@
 //
 
 import Cocoa
+import IOKit
 import Kit
 
 internal class SensorsReader: Reader<Sensors_List> {
@@ -166,6 +167,11 @@ internal class SensorsReader: Reader<Sensors_List> {
             if !self.unknownSensorsState && sensors[i].group == .unknown { continue }
             
             var newValue = SMC.shared.getValue(sensors[i].key) ?? 0
+            #if arch(arm64)
+            if sensors[i].key == "PPBR", let chargingPower = self.batteryChargingPower() {
+                newValue = chargingPower
+            }
+            #endif
             if sensors[i].type == .temperature && sensors[i].group == .CPU &&
                 (newValue < 10 || newValue > 120) { // fix for m2 broken sensors
                 newValue = sensors[i].value
@@ -356,6 +362,31 @@ internal class SensorsReader: Reader<Sensors_List> {
         self.unknownSensorsState = Store.shared.bool(key: "Sensors_unknown", defaultValue: false)
     }
 }
+
+#if arch(arm64)
+extension SensorsReader {
+    private func batteryChargingPower() -> Double? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+        guard service != IO_OBJECT_NULL else { return nil }
+        defer { IOObjectRelease(service) }
+
+        var properties: Unmanaged<CFMutableDictionary>?
+        guard IORegistryEntryCreateCFProperties(service, &properties, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+              let battery = properties?.takeRetainedValue() as? [String: Any],
+              battery["IsCharging"] as? Bool == true else { return nil }
+
+        // IORegistry can expose signed readings as unsigned 64-bit numbers.
+        if let data = battery["BatteryData"] as? [String: Any],
+           let power = data["BatteryPower"] as? NSNumber, power.int64Value > 0 {
+            return Double(power.int64Value) / 1000
+        }
+
+        guard let voltage = battery["Voltage"] as? NSNumber, voltage.int64Value > 0,
+              let current = battery["Amperage"] as? NSNumber, current.int64Value > 0 else { return nil }
+        return Double(voltage.int64Value) * Double(current.int64Value) / 1_000_000
+    }
+}
+#endif
 
 // MARK: - Fans
 

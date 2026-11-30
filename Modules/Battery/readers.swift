@@ -162,7 +162,15 @@ internal class UsageReader: Reader<Battery_Usage> {
         self.usage.ACwatts = ACwatts
         
         let calculatedPower = self.usage.voltage * (Double(self.usage.current) / 1000)
-        self.usage.batteryPower = isARM ? (SMC.shared.getValue("PPBR") ?? calculatedPower) : calculatedPower
+        if isARM && self.usage.isCharging {
+            if let power = batteryData?["BatteryPower"] as? NSNumber, power.int64Value > 0 {
+                self.usage.batteryPower = Double(power.int64Value) / 1000
+            } else {
+                self.usage.batteryPower = calculatedPower
+            }
+        } else {
+            self.usage.batteryPower = isARM ? (SMC.shared.getValue("PPBR") ?? calculatedPower) : calculatedPower
+        }
         self.usage.adapterPower = SMC.shared.getValue("PDTR") ?? 0
         self.usage.adapterVoltage = 0
         if !self.usage.isBatteryPowered, let adapterDetails = self.getAdapterDetails() {

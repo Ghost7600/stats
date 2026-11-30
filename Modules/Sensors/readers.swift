@@ -10,6 +10,7 @@
 //
 
 import Cocoa
+import IOKit
 import Kit
 
 internal class SensorsReader: Reader<Sensors_List> {
@@ -20,6 +21,7 @@ internal class SensorsReader: Reader<Sensors_List> {
     private var lastRead: TimeInterval = ProcessInfo.processInfo.systemUptime
     private let firstRead: TimeInterval = ProcessInfo.processInfo.systemUptime
     private var lastIOSensorsRead: Date? = nil
+    private var lastCLPCEnergy: [CLPCEnergyChannel: Double] = [:]
     
     private var HIDState: Bool {
         Store.shared.bool(key: "Sensors_hid", defaultValue: false)
@@ -544,29 +546,61 @@ extension SensorsReader {
 
 extension SensorsReader {
     private func getChannels() -> CFMutableDictionary? {
-        let channelNames: [(String, String?)] = [("Energy Model", nil)]
-        
-        var channels: [CFDictionary] = []
-        for (gname, sname) in channelNames {
-            let channel = IOReportCopyChannelsInGroup(gname as CFString?, sname as CFString?, 0, 0, 0)
-            guard let channel = channel?.takeRetainedValue() else { continue }
-            channels.append(channel)
-        }
-        
-        guard let chan = channels.first else { return nil }
-        for i in 1..<channels.count {
-            IOReportMergeChannels(chan, channels[i], nil)
-        }
-        
-        let size = CFDictionaryGetCount(chan)
-        guard let channel = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, size, chan),
-              let chan = channel as? [String: Any], chan["IOReportChannels"] != nil else {
-            return nil
-        }
-        
-        return channel
+        let energyModel = IOReportCopyChannelsInGroup("Energy Model" as CFString, nil, 0, 0, 0)?.takeRetainedValue()
+        var report = energyModel as? [String: Any] ?? [:]
+        var channels = report["IOReportChannels"] as? [NSDictionary] ?? []
+        #if arch(arm64)
+        channels.append(contentsOf: Self.m1EnergyChannels())
+        #endif
+        guard !channels.isEmpty else { return nil }
+        report["IOReportChannels"] = channels
+        return CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, report as CFDictionary)
     }
-    
+
+    private enum CLPCEnergyChannel: String {
+        case cpu = "CPU Energy"
+        case gpu = "GPU Energy"
+        case ane = "ANE"
+        case ram = "DRAM"
+    }
+
+    #if arch(arm64)
+    private static func m1EnergyChannels() -> [NSDictionary] {
+        guard ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 27 else { return [] }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleCLPC"))
+        guard service != IO_OBJECT_NULL else { return [] }
+        defer { IOObjectRelease(service) }
+
+        let publisher = IORegistryEntryCreateCFProperty(service, "CFBundleIdentifier" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String
+        var driverID: UInt64 = 0
+        guard publisher == "com.apple.driver.AppleT8103CLPCv3",
+              IORegistryEntryGetRegistryEntryID(service, &driverID) == KERN_SUCCESS else { return [] }
+
+        // M1 aggregate counter mappings from Shirakawa-Kotone's patch in exelban/stats#3740.
+        let counters: [(channel: CLPCEnergyChannel, index: UInt64, key: UInt64)] = [
+            (.cpu, 16, 0x2cdd_31f2),
+            (.gpu, 25, 0x21be_cf42),
+            (.ane, 24, 0x0667_fb81),
+            (.ram, 26, 0xc0c2_0839)
+        ]
+        let simplePowerCounter: UInt64 = 1 | (2 << 16) | (1 << 32)
+        let nanojoules: UInt64 = (3 << 56) | (118 << 32)
+        return counters.compactMap { counter in
+            let reportID = (counter.index << 32) | counter.key
+            let descriptor: [String: Any] = [
+                "DriverID": driverID,
+                "DriverName": "AppleCLPC",
+                "IOReportGroupName": "CLPC",
+                "IOReportSubGroupName": "Energy Counters",
+                "IOReportChannelInfo": ["IOReportChannelUnit": nanojoules],
+                "LegendChannel": [reportID, simplePowerCounter, counter.channel.rawValue] as [Any]
+            ]
+            // IOReport adds cached fields to channel descriptors while sampling.
+            return CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, descriptor as CFDictionary) as NSDictionary?
+        }
+    }
+    #endif
+
     private func initIOSensors() -> [Sensor] {
         guard let (cpu, gpu, ane, ram, pci) = self.IOSensors() else { return [] }
         return [
@@ -597,18 +631,24 @@ extension SensorsReader {
         let prevANE = self.powers.ANE
         let prevRAM = self.powers.RAM
         let prevPCI = self.powers.PCI
+        var clpcEnergy: [CLPCEnergyChannel: Double] = [:]
         
         for i in 0..<CFArrayGetCount(items) {
             let dict = CFArrayGetValueAtIndex(items, i)
             let item = unsafeBitCast(dict, to: CFDictionary.self)
             
             guard let group = IOReportChannelGetGroup(item)?.takeUnretainedValue() as? String,
-                  group == "Energy Model",
                   let channel = IOReportChannelGetChannelName(item)?.takeUnretainedValue() as? String,
                   let unit = IOReportChannelGetUnitLabel(item)?.takeUnretainedValue() as? String else { continue }
             
             let value = Double(IOReportSimpleGetIntegerValue(item, 0))
-            
+
+            if group == "CLPC", unit == "nJ", value > 0, let counter = CLPCEnergyChannel(rawValue: channel) {
+                clpcEnergy[counter] = value.power(unit)
+                continue
+            }
+            guard group == "Energy Model" else { continue }
+
             if channel.hasSuffix("CPU Energy") {
                 self.powers.CPU = value.power(unit)
             } else if channel.hasSuffix("GPU Energy") {
@@ -622,17 +662,25 @@ extension SensorsReader {
             }
         }
         
+        let previousCLPCEnergy = self.lastCLPCEnergy
+        self.lastCLPCEnergy = clpcEnergy
         guard let lastIOSensorsRead = self.lastIOSensorsRead else {
             self.lastIOSensorsRead = now
             return (0, 0, 0, 0, 0)
         }
         let elapsed = now.timeIntervalSince(lastIOSensorsRead)
         defer { self.lastIOSensorsRead = now }
+        func power(_ channel: CLPCEnergyChannel, currentEnergy: Double, previousEnergy: Double) -> Double {
+            if let current = clpcEnergy[channel], let previous = previousCLPCEnergy[channel], current >= previous {
+                return Self.appleSiliconPower(currentEnergy: current, previousEnergy: previous, elapsed: elapsed)
+            }
+            return Self.appleSiliconPower(currentEnergy: currentEnergy, previousEnergy: previousEnergy, elapsed: elapsed)
+        }
         return (
-            Self.appleSiliconPower(currentEnergy: self.powers.CPU, previousEnergy: prevCPU, elapsed: elapsed),
-            Self.appleSiliconPower(currentEnergy: self.powers.GPU, previousEnergy: prevGPU, elapsed: elapsed),
-            Self.appleSiliconPower(currentEnergy: self.powers.ANE, previousEnergy: prevANE, elapsed: elapsed),
-            Self.appleSiliconPower(currentEnergy: self.powers.RAM, previousEnergy: prevRAM, elapsed: elapsed),
+            power(.cpu, currentEnergy: self.powers.CPU, previousEnergy: prevCPU),
+            power(.gpu, currentEnergy: self.powers.GPU, previousEnergy: prevGPU),
+            power(.ane, currentEnergy: self.powers.ANE, previousEnergy: prevANE),
+            power(.ram, currentEnergy: self.powers.RAM, previousEnergy: prevRAM),
             Self.appleSiliconPower(currentEnergy: self.powers.PCI, previousEnergy: prevPCI, elapsed: elapsed)
         )
     }
